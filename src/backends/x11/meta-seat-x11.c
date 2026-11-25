@@ -2757,6 +2757,12 @@ meta_seat_x11_get_core_pointer (MetaSeatX11 *seat_x11)
   return seat_x11->core_pointer;
 }
 
+ClutterInputDevice *
+meta_seat_x11_get_core_keyboard (MetaSeatX11 *seat_x11)
+{
+  return seat_x11->core_keyboard;
+}
+
 ClutterEventSequence *
 meta_seat_x11_get_pointer_emulating_sequence (MetaSeatX11 *seat_x11)
 {

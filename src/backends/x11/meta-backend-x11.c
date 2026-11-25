@@ -398,7 +398,7 @@ handle_host_xevent (MetaBackend *backend,
                 {
                   ClutterInputDevice *keyboard;
 
-                  keyboard = clutter_seat_get_keyboard (seat);
+                  keyboard = meta_seat_x11_get_core_keyboard (META_SEAT_X11 (seat));
                   if (keyboard)
                     {
                       ClutterEvent *state_event;
