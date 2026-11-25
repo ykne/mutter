@@ -55,6 +55,7 @@
 #include "backends/x11/meta-renderer-x11.h"
 #include "backends/x11/meta-xkb-a11y-x11.h"
 #include "clutter/clutter.h"
+#include "clutter/clutter-mutter.h"
 #include "compositor/compositor-private.h"
 #include "compositor/meta-window-drag.h"
 #include "core/display-private.h"
@@ -381,6 +382,44 @@ handle_host_xevent (MetaBackend *backend,
               keymap_changed (backend);
               break;
             case XkbStateNotify:
+              /* Upstream's native backend queues a CLUTTER_KEY_STATE event
+               * whenever a key event changes the active modifier set, and
+               * gnome-shell's SwitcherPopup (Alt+Tab, input-source switch
+               * via Ctrl+Space / Super+Space, ...) relies on the resulting
+               * ClutterKeyController::modifier-change signal to notice
+               * the modifier being released. Nothing generated those
+               * events under the X11 backend, so a popup opened while its
+               * modifier was held never saw it released and stayed up
+               * until Enter/Escape was pressed. XkbStateNotify carries the
+               * post-event modifier state, so synthesize the event here. */
+              if (xkb_ev->state.changed &
+                  (XkbModifierStateMask | XkbModifierBaseMask |
+                   XkbModifierLatchMask | XkbModifierLockMask))
+                {
+                  ClutterInputDevice *keyboard;
+
+                  keyboard = clutter_seat_get_keyboard (seat);
+                  if (keyboard)
+                    {
+                      ClutterEvent *state_event;
+                      ClutterModifierSet raw_modifiers = {
+                        .pressed = xkb_ev->state.base_mods,
+                        .latched = xkb_ev->state.latched_mods,
+                        .locked = xkb_ev->state.locked_mods,
+                      };
+
+                      state_event =
+                        clutter_event_key_state_new (CLUTTER_EVENT_NONE,
+                                                     (int64_t) xkb_ev->state.time * 1000,
+                                                     keyboard,
+                                                     raw_modifiers,
+                                                     xkb_ev->state.mods |
+                                                     (xkb_ev->state.ptr_buttons & 0x1f00));
+                      clutter_event_put (state_event);
+                      clutter_event_free (state_event);
+                    }
+                }
+
               if (xkb_ev->state.changed & XkbGroupLockMask)
                 {
                   int layout_group;
