@@ -468,6 +468,10 @@ static void
 meta_a11y_manager_constructed (GObject *object)
 {
   MetaA11yManager *a11y_manager = META_A11Y_MANAGER (object);
+  MetaContext *context;
+
+  g_assert (a11y_manager->backend);
+  context = meta_backend_get_context (a11y_manager->backend);
 
   G_OBJECT_CLASS (meta_a11y_manager_parent_class)->constructed (object);
 
@@ -480,7 +484,9 @@ meta_a11y_manager_constructed (GObject *object)
     g_bus_own_name (G_BUS_TYPE_SESSION,
                     "org.freedesktop.a11y.Manager",
                     G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT |
-                    G_BUS_NAME_OWNER_FLAGS_NONE,
+                    (meta_context_is_replacing (context) ?
+                     G_BUS_NAME_OWNER_FLAGS_REPLACE :
+                     G_BUS_NAME_OWNER_FLAGS_NONE),
                     on_bus_acquired,
                     on_name_acquired,
                     on_name_lost,

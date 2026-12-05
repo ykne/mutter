@@ -251,11 +251,17 @@ void meta_display_sanity_check_timestamps (MetaDisplay *display,
 void meta_display_remove_pending_pings_for_window (MetaDisplay *display,
                                                    MetaWindow  *window);
 
+gboolean meta_display_show_restart_message (MetaDisplay *display,
+                                            const char  *message);
+gboolean meta_display_request_restart      (MetaDisplay *display);
+
 gboolean meta_display_show_resize_popup (MetaDisplay  *display,
                                          gboolean      show,
                                          MtkRectangle *rect,
                                          int           display_w,
                                          int           display_h);
+
+void meta_set_is_restart (gboolean whether);
 
 gboolean meta_display_windows_are_interactable (MetaDisplay *display);
 
