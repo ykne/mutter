@@ -586,6 +586,7 @@ meta_window_x11_initialize_state (MetaWindow *window)
     {
       MtkRectangle rect;
       MetaGravity gravity = window->size_hints.win_gravity;
+      gboolean adopting;
 
       rect.x = window->size_hints.x;
       rect.y = window->size_hints.y;
@@ -597,12 +598,38 @@ meta_window_x11_initialize_state (MetaWindow *window)
 
       meta_window_config_set_size (config, rect.width, rect.height);
 
+      /* A window that is already mapped when we start managing it (we are
+       * adopting it, e.g. after a compositor restart or crash) will never
+       * send a MapRequest, so meta_window_x11_configure() - which is what
+       * normally marks a window ready and applies its initial config -
+       * never runs for it. Without that the window is never ready, its
+       * initial move/resize never happens, and its buffer rect stays
+       * empty: the actor is drawn at the origin and can't be focused.
+       * Adopt it where it currently is.
+       */
+      adopting = window->mapped && !meta_window_is_ready (window);
+
       if (window->size_hints.flags & META_SIZE_HINTS_USER_POSITION ||
-          meta_window_config_get_is_fullscreen (config))
+          meta_window_config_get_is_fullscreen (config) ||
+          adopting)
         meta_window_config_set_position (config, rect.x, rect.y);
 
-      if (meta_window_is_ready (window))
-        meta_window_process_config (window, config);
+      if (adopting)
+        {
+          /* Not ready yet, so this just queues the config; it gets
+           * applied from the idle move-resize once the window has been
+           * fully created and handed to the compositor. Applying it
+           * right now (e.g. maximize) would run compositor size-change
+           * handling on a window that doesn't have an actor yet.
+           */
+          meta_window_process_config (window, config);
+          meta_window_notify_ready (window);
+          meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
+        }
+      else if (meta_window_is_ready (window))
+        {
+          meta_window_process_config (window, config);
+        }
     }
 }
 
