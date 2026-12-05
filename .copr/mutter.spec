@@ -184,6 +184,7 @@ Viewer for nested mutter instances.
 %{_libdir}/mutter-%{mutter_api_version}/
 %exclude %{_libdir}/mutter-%{mutter_api_version}/*.gir
 %{_libexecdir}/mutter-backlight-helper
+%{_libexecdir}/mutter-restart-helper
 %{_libexecdir}/mutter-x11-frames
 %{_mandir}/man1/mutter.1*
 %{_mandir}/man1/gdctl.1*
