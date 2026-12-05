@@ -28,6 +28,7 @@
 #include "clutter/clutter-mutter.h"
 #include "clutter/clutter.h"
 #include "meta/main.h"
+#include "meta/meta-backend.h"
 #include "meta/meta-context.h"
 #include "meta/meta-idle-monitor.h"
 #include "meta/util.h"
