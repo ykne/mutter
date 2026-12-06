@@ -527,6 +527,8 @@ meta_window_x11_manage (MetaWindow *window)
 
   meta_sync_counter_init (&priv->sync_counter, window, priv->xwindow);
 
+  priv->mapped_when_managed = window->mapped;
+
   meta_x11_display_register_x_window (display->x11_display,
                                       &priv->xwindow,
                                       window);
@@ -607,7 +609,7 @@ meta_window_x11_initialize_state (MetaWindow *window)
        * empty: the actor is drawn at the origin and can't be focused.
        * Adopt it where it currently is.
        */
-      adopting = window->mapped && !meta_window_is_ready (window);
+      adopting = priv->mapped_when_managed && !meta_window_is_ready (window);
 
       if (window->size_hints.flags & META_SIZE_HINTS_USER_POSITION ||
           meta_window_config_get_is_fullscreen (config) ||

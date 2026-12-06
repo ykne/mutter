@@ -103,6 +103,12 @@ struct _MetaWindowX11Private
    * the wrong X window and never actually release the grab. */
   Window focus_click_grab_xwindow;
 
+  /* Whether the window was already mapped when we started managing it,
+   * i.e. it is being adopted rather than newly created. Cached because
+   * window->mapped is cleared when the window gets reparented into its
+   * frame, before the initial state is set up. */
+  gboolean mapped_when_managed;
+
   /* Bypass compositor hints */
   MetaBypassCompositorHint bypass_compositor;
 
