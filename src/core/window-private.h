@@ -955,4 +955,6 @@ void meta_window_set_target_monitor_from_number (MetaWindow *window,
 
 void meta_window_notify_ready (MetaWindow *window);
 
+void meta_window_mark_adopted (MetaWindow *window);
+
 gboolean meta_window_is_ready (MetaWindow *window);

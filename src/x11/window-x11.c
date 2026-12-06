@@ -622,6 +622,7 @@ meta_window_x11_initialize_state (MetaWindow *window)
            * right now (e.g. maximize) would run compositor size-change
            * handling on a window that doesn't have an actor yet.
            */
+          meta_window_mark_adopted (window);
           meta_window_process_config (window, config);
           meta_window_notify_ready (window);
           meta_window_queue (window, META_QUEUE_MOVE_RESIZE);

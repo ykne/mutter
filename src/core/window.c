@@ -197,12 +197,44 @@ typedef struct _MetaWindowPrivate
   MetaWindowConfig *pending_config;
 
   gboolean is_ready;
+
+  /* Set for a window that was already mapped when we started managing it
+   * (see meta_window_x11_initialize_state()) until its initial config has
+   * been applied. */
+  gboolean adopted;
+  gboolean applying_adopted_config;
 } MetaWindowPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_CODE (MetaWindow, meta_window, G_TYPE_OBJECT,
                                   G_ADD_PRIVATE (MetaWindow)
                                   G_IMPLEMENT_INTERFACE (G_TYPE_INITABLE,
                                                          initable_iface_init))
+
+/* Size-change effects (maximize/fullscreen/tile animations) are announced
+ * to the compositor plugin and only completed once the actor's size has
+ * actually changed. When an already-mapped window is adopted its actor is
+ * created at the window's current X geometry, so applying its maximized or
+ * fullscreen state doesn't change the size anymore: the "size-changed"
+ * notification never arrives, the effect is never completed, and when the
+ * window is later closed its actor is kept alive forever (invisible, but
+ * still covering and swallowing input for whatever is beneath it). There is
+ * nothing to animate when adopting a window anyway, so skip the effect.
+ */
+static void
+size_change_window_effect (MetaCompositor *compositor,
+                           MetaWindow     *window,
+                           MetaSizeChange  which_change,
+                           MtkRectangle   *old_frame_rect,
+                           MtkRectangle   *old_buffer_rect)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  if (priv->applying_adopted_config)
+    return;
+
+  meta_compositor_size_change_window (compositor, window, which_change,
+                                      old_frame_rect, old_buffer_rect);
+}
 
 enum
 {
@@ -2985,7 +3017,7 @@ maximize_window (MetaWindow       *window,
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
 
-      meta_compositor_size_change_window (window->display->compositor, window,
+      size_change_window_effect (window->display->compositor, window,
                                           META_SIZE_CHANGE_MAXIMIZE,
                                           &old_frame_rect, &old_buffer_rect);
 
@@ -3398,7 +3430,7 @@ tile_window (MetaWindow       *window,
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
 
-      meta_compositor_size_change_window (window->display->compositor, window,
+      size_change_window_effect (window->display->compositor, window,
                                           META_SIZE_CHANGE_MAXIMIZE,
                                           &old_frame_rect, &old_buffer_rect);
     }
@@ -3699,7 +3731,7 @@ unmaximize_window (MetaWindow       *window,
             window->saved_rect_fullscreen = target_rect;
         }
 
-      meta_compositor_size_change_window (window->display->compositor, window,
+      size_change_window_effect (window->display->compositor, window,
                                           META_SIZE_CHANGE_UNMAXIMIZE,
                                           &old_frame_rect, &old_buffer_rect);
 
@@ -3833,7 +3865,7 @@ fullscreen_window (MetaWindow       *window,
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
 
-      meta_compositor_size_change_window (window->display->compositor,
+      size_change_window_effect (window->display->compositor,
                                           window, META_SIZE_CHANGE_FULLSCREEN,
                                           &old_frame_rect, &old_buffer_rect);
 
@@ -3906,7 +3938,7 @@ unfullscreen_window (MetaWindow       *window,
       meta_window_recalc_features (window);
       set_net_wm_state (window);
 
-      meta_compositor_size_change_window (window->display->compositor,
+      size_change_window_effect (window->display->compositor,
                                           window, META_SIZE_CHANGE_UNFULLSCREEN,
                                           &old_frame_rect, &old_buffer_rect);
 
@@ -4807,7 +4839,7 @@ meta_window_move_to_monitor_internal (MetaWindow          *window,
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
 
-      meta_compositor_size_change_window (window->display->compositor, window,
+      size_change_window_effect (window->display->compositor, window,
                                           META_SIZE_CHANGE_MONITOR_MOVE,
                                           &old_frame_rect, &old_buffer_rect);
 
@@ -4857,7 +4889,10 @@ meta_window_idle_move_resize (MetaWindow *window)
 
   if (priv->pending_config)
     {
+      priv->applying_adopted_config = priv->adopted;
+      priv->adopted = FALSE;
       meta_window_process_config (window, priv->pending_config);
+      priv->applying_adopted_config = FALSE;
       g_clear_object (&priv->pending_config);
       return;
     }
@@ -9455,6 +9490,14 @@ meta_window_notify_ready (MetaWindow *window)
   MetaWindowPrivate *priv = meta_window_get_instance_private (window);
 
   priv->is_ready = TRUE;
+}
+
+void
+meta_window_mark_adopted (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  priv->adopted = TRUE;
 }
 
 gboolean
