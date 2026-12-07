@@ -26,6 +26,7 @@
 #include <gudev/gudev.h>
 #endif
 
+#include "backends/meta-backend-private.h"
 #include "backends/meta-input-settings-private.h"
 #include "backends/x11/meta-backend-x11.h"
 #include "backends/x11/meta-clutter-backend-x11.h"
@@ -1134,6 +1135,30 @@ translate_raw_event (MetaSeatX11 *seat_x11,
             emulate_motion (seat_x11, x, y);
         }
       break;
+    case XI_RawKeyPress:
+      {
+        ClutterInputDevice *source;
+        const char *name;
+
+        /* Key presses are delivered straight to the focused X client, so
+         * the stage never sees them and they would never update the last
+         * used device (which e.g. the on-screen keyboard uses to hide
+         * itself while typing on a real keyboard). Use the raw event for
+         * that, with the physical slave device as the source, ignoring
+         * synthetic XTEST input (e.g. the on-screen keyboard's own keys).
+         */
+        source = g_hash_table_lookup (seat_x11->devices_by_id,
+                                      GINT_TO_POINTER (xev->sourceid));
+        if (!source)
+          break;
+
+        name = clutter_input_device_get_device_name (source);
+        if (name && strstr (name, "XTEST"))
+          break;
+
+        meta_backend_update_last_device (seat_x11->backend, source);
+        break;
+      }
     case XI_RawButtonPress:
     case XI_RawButtonRelease:
       g_debug ("raw button %s: device:%d '%s' button %i",
@@ -1612,6 +1637,7 @@ meta_seat_x11_constructed (GObject *object)
   XISetMask (mask, XI_RawMotion);
   XISetMask (mask, XI_RawButtonPress);
   XISetMask (mask, XI_RawButtonRelease);
+  XISetMask (mask, XI_RawKeyPress);
 
   if (meta_backend_x11_get_barriers (META_BACKEND_X11 (seat_x11->backend)))
     {
@@ -2128,6 +2154,7 @@ meta_seat_x11_translate_event (MetaSeatX11  *seat,
     return NULL;
 
   if (cookie->evtype == XI_RawMotion ||
+      cookie->evtype == XI_RawKeyPress ||
       cookie->evtype == XI_RawButtonPress ||
       cookie->evtype == XI_RawButtonRelease)
     {

@@ -264,6 +264,9 @@ gboolean meta_backend_is_hw_cursors_inhibited (MetaBackend *backend);
 void meta_backend_update_from_event (MetaBackend  *backend,
                                      ClutterEvent *event);
 
+void meta_backend_update_last_device (MetaBackend        *backend,
+                                     ClutterInputDevice *device);
+
 char * meta_backend_get_vendor_name (MetaBackend *backend,
                                      const char  *pnp_id);
 

@@ -370,7 +370,7 @@ update_last_device (MetaBackend *backend)
                  priv->current_device);
 }
 
-static void
+void
 meta_backend_update_last_device (MetaBackend        *backend,
                                  ClutterInputDevice *device)
 {
