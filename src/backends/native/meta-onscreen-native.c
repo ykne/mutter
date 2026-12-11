@@ -50,6 +50,7 @@
 #include "backends/native/meta-renderer-egl.h"
 #include "backends/native/meta-renderer-native-gles3.h"
 #include "backends/native/meta-renderer-native-private.h"
+#include "backends/native/meta-secondary-gpu-copy-state.h"
 #include "backends/native/meta-egl-gbm.h"
 #include "cogl/cogl.h"
 #include "cogl/cogl-context-private.h"
@@ -66,11 +67,6 @@
  */
 #define MAX_DAMAGE_RECTANGLES 16
 
-/*
- * The maximum supported buffer age for secondary GPU surfaces.
- */
-#define MAX_SECONDARY_GPU_BUFFER_AGE 2
-
 typedef enum _MetaSharedFramebufferImportStatus
 {
   /* Not tried importing yet. */
@@ -86,18 +82,10 @@ typedef struct _MetaOnscreenNativeSecondaryGpuState
   MetaGpuKms *gpu_kms;
   MetaRendererNativeGpuData *renderer_gpu_data;
 
-  struct {
-    MetaDrmBufferGbm *buffer_gbm[2];
-    int buffer_index;
-  } gbm;
+  MetaDrmBufferGbm *buffer_gbm[2];
+  MetaDrmBufferDumb *dumb_fbs[3];
 
-  struct {
-    MetaDrmBufferDumb *current_dumb_fb;
-    MetaDrmBufferDumb *dumb_fbs[3];
-  } cpu;
-
-  MtkRegion *damage_regions[MAX_SECONDARY_GPU_BUFFER_AGE];
-  int damage_region_index;
+  MetaSecondaryGpuCopyState *copy_state;
 
   gboolean noted_primary_gpu_copy_ok;
   gboolean noted_primary_gpu_copy_failed;
@@ -139,7 +127,6 @@ struct _MetaOnscreenNative
   MetaDrmBuffer *presented_buffer;
   ClutterFrame *posted_frame;
   ClutterFrame *next_frame;
-  GSource *next_frame_ready_source;
 
   struct {
     struct gbm_surface *surface;
@@ -537,21 +524,6 @@ page_flip_feedback_flipped (MetaKmsCrtc  *kms_crtc,
 }
 
 static void
-page_flip_feedback_ready (MetaKmsCrtc *kms_crtc,
-                          gpointer     user_data)
-{
-  ClutterFrame *frame = user_data;
-  CoglFrameInfo *frame_info = clutter_frame_get_cogl_frame_info (frame);
-  CoglOnscreen *onscreen = cogl_frame_info_get_onscreen (frame_info);
-
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
-
-  notify_frame_info_complete (frame_info);
-
-  meta_onscreen_native_clear_posted_fb (onscreen);
-}
-
-static void
 page_flip_feedback_mode_set_fallback (MetaKmsCrtc *kms_crtc,
                                       gpointer     user_data)
 {
@@ -583,11 +555,6 @@ page_flip_feedback_discarded (MetaKmsCrtc  *kms_crtc,
   MetaOnscreenNative *onscreen_native = META_ONSCREEN_NATIVE (onscreen);
   int64_t frame_counter;
 
-  /*
-   * Page flipping failed, but we want to fail gracefully, so to avoid freezing
-   * the frame clock, emit a symbolic flip.
-   */
-
   if (error &&
       !g_error_matches (error,
                         G_IO_ERROR,
@@ -595,7 +562,7 @@ page_flip_feedback_discarded (MetaKmsCrtc  *kms_crtc,
 
     g_warning ("Page flip discarded: %s", error->message);
 
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
+  frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
 
   frame_counter = cogl_frame_info_get_frame_counter (frame_info);
 
@@ -618,7 +585,6 @@ page_flip_feedback_discarded (MetaKmsCrtc  *kms_crtc,
 
 static const MetaKmsPageFlipListenerVtable page_flip_listener_vtable = {
   .flipped = page_flip_feedback_flipped,
-  .ready = page_flip_feedback_ready,
   .mode_set_fallback = page_flip_feedback_mode_set_fallback,
   .discarded = page_flip_feedback_discarded,
 };
@@ -967,24 +933,18 @@ secondary_gpu_release_dumb (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_s
 {
   unsigned i;
 
-  for (i = 0; i < G_N_ELEMENTS (secondary_gpu_state->cpu.dumb_fbs); i++)
-    g_clear_object (&secondary_gpu_state->cpu.dumb_fbs[i]);
+  for (i = 0; i < G_N_ELEMENTS (secondary_gpu_state->dumb_fbs); i++)
+    g_clear_object (&secondary_gpu_state->dumb_fbs[i]);
 }
 
 static void
 secondary_gpu_state_free (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state)
 {
-  unsigned int i;
-
-  g_clear_object (&secondary_gpu_state->gbm.buffer_gbm[0]);
-  g_clear_object (&secondary_gpu_state->gbm.buffer_gbm[1]);
+  g_clear_object (&secondary_gpu_state->buffer_gbm[0]);
+  g_clear_object (&secondary_gpu_state->buffer_gbm[1]);
   g_clear_object (&secondary_gpu_state->source_framebuffer);
-
-  for (i = 0; i < MAX_SECONDARY_GPU_BUFFER_AGE; i++)
-    {
-      g_clear_pointer (&secondary_gpu_state->damage_regions[i],
-                       mtk_region_unref);
-    }
+  g_clear_pointer (&secondary_gpu_state->copy_state,
+                   meta_secondary_gpu_copy_state_free);
 
   secondary_gpu_release_dumb (secondary_gpu_state);
 
@@ -1021,97 +981,12 @@ import_shared_framebuffer (CoglOnscreen                        *onscreen,
       meta_topic (META_DEBUG_KMS,
                   "Using zero-copy for %s succeeded once.",
                   meta_render_device_get_name (render_device));
+      meta_secondary_gpu_copy_state_reset (secondary_gpu_state->copy_state);
     }
 
   secondary_gpu_state->import_status =
     META_SHARED_FRAMEBUFFER_IMPORT_STATUS_OK;
   return imported_buffer;
-}
-
-static MtkRegion *
-build_bo_full_damage_rectangle (struct gbm_bo *bo)
-{
-  return mtk_region_create_rectangle (&MTK_RECTANGLE_INIT (0, 0,
-                                                           gbm_bo_get_width (bo),
-                                                           gbm_bo_get_height (bo)));
-}
-
-static void
-push_secondary_gpu_damage_rectangles (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state,
-                                      struct gbm_bo                       *bo,
-                                      const MtkRegion                     *region)
-{
-  MtkRegion *region_to_store = NULL;
-  int write_index = secondary_gpu_state->damage_region_index;
-
-  if (mtk_region_num_rectangles (region) > 0)
-    region_to_store = mtk_region_copy (region);
-  else
-    region_to_store = build_bo_full_damage_rectangle (bo);
-
-  if (secondary_gpu_state->damage_regions[write_index] != NULL)
-    mtk_region_unref (secondary_gpu_state->damage_regions[write_index]);
-
-  secondary_gpu_state->damage_regions[write_index] = region_to_store;
-  secondary_gpu_state->damage_region_index =
-    (secondary_gpu_state->damage_region_index + 1) % MAX_SECONDARY_GPU_BUFFER_AGE;
-}
-
-static MtkRegion *
-build_secondary_gpu_damage_region (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state,
-                                   struct gbm_bo                       *bo,
-                                   int                                  age)
-{
-  int i, damage_region_index;
-  g_autoptr (MtkRegion) region = NULL;
-
-  if (age == 0)
-    return build_bo_full_damage_rectangle (bo);
-
-  region = mtk_region_create ();
-
-  for (i = 1; i <= age; ++i)
-    {
-      MtkRegion *damage_region;
-
-      damage_region_index = ((secondary_gpu_state->damage_region_index - i) %
-                             MAX_SECONDARY_GPU_BUFFER_AGE);
-
-      if (damage_region_index < 0)
-        damage_region_index += MAX_SECONDARY_GPU_BUFFER_AGE;
-
-      damage_region =
-        secondary_gpu_state->damage_regions[damage_region_index];
-
-      if (damage_region != NULL)
-        mtk_region_union (region, damage_region);
-    }
-
-  if (mtk_region_num_rectangles (region) > MAX_DAMAGE_RECTANGLES)
-    return build_bo_full_damage_rectangle (bo);
-
-  return g_steal_pointer (&region);
-}
-
-static MetaDrmBufferGbm *
-get_secondary_gpu_buffer_and_age (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state,
-                                  int                                 *out_buffer_age)
-{
-  int buffer_index = secondary_gpu_state->gbm.buffer_index;
-
-  if (buffer_index < 0)
-    {
-      buffer_index += 2;
-      secondary_gpu_state->gbm.buffer_index++;
-      *out_buffer_age = 0;
-    }
-  else
-    {
-      secondary_gpu_state->gbm.buffer_index = 1 - buffer_index;
-      *out_buffer_age = 2;
-    }
-
-  return g_object_ref (secondary_gpu_state->gbm.buffer_gbm[buffer_index]);
 }
 
 static MetaDrmBuffer *
@@ -1134,9 +1009,9 @@ copy_shared_framebuffer_gpu (CoglOnscreen                         *onscreen,
   EGLSync egl_sync = EGL_NO_SYNC;
   g_autofd int sync_fd = -1;
   EGLImageKHR dst_egl_image, src_egl_image;
-  int buffer_age;
+  unsigned int buffer_index;
   g_autoptr (MtkRegion) blit_region = NULL;
-  g_autoptr (MtkRegion) region_to_push = NULL;
+  gboolean buffer_copied = FALSE;
 
   COGL_TRACE_BEGIN_SCOPED (CopySharedFramebufferSecondaryGpu,
                            "copy_shared_framebuffer_gpu()");
@@ -1199,8 +1074,10 @@ copy_shared_framebuffer_gpu (CoglOnscreen                         *onscreen,
       goto done;
     }
 
-  dst_buffer_gbm = get_secondary_gpu_buffer_and_age (secondary_gpu_state,
-                                                     &buffer_age);
+  buffer_index = meta_secondary_gpu_copy_state_get_next_buffer_index (
+    secondary_gpu_state->copy_state);
+  dst_buffer_gbm =
+    g_object_ref (secondary_gpu_state->buffer_gbm[buffer_index]);
   dst_bo = meta_drm_buffer_gbm_get_bo (dst_buffer_gbm);
   dst_egl_image = meta_egl_ensure_gbm_bo_egl_image (renderer_egl,
                                                     dst_bo,
@@ -1212,9 +1089,10 @@ copy_shared_framebuffer_gpu (CoglOnscreen                         *onscreen,
       goto done;
     }
 
-  push_secondary_gpu_damage_rectangles (secondary_gpu_state, src_bo, region);
-  blit_region = build_secondary_gpu_damage_region (secondary_gpu_state,
-                                                   src_bo, buffer_age);
+  blit_region = meta_secondary_gpu_copy_state_get_damage (
+    secondary_gpu_state->copy_state,
+    region,
+    MAX_DAMAGE_RECTANGLES);
 
   if (!meta_renderer_native_gles3_blit_shared_bo (driver,
                                                   renderer_egl,
@@ -1228,6 +1106,7 @@ copy_shared_framebuffer_gpu (CoglOnscreen                         *onscreen,
       g_prefix_error (error, "Failed to blit shared framebuffer: ");
       goto done;
     }
+  buffer_copied = TRUE;
 
   sync_fd = cogl_renderer_egl_create_sync_fd (renderer_egl, error);
   if (sync_fd < 0)
@@ -1239,6 +1118,11 @@ copy_shared_framebuffer_gpu (CoglOnscreen                         *onscreen,
   meta_frame_native_set_sync_fd (frame_native, g_steal_fd (&sync_fd));
 
 done:
+  meta_secondary_gpu_copy_state_finish_frame (
+    secondary_gpu_state->copy_state,
+    region,
+    buffer_copied);
+
   if (egl_sync != EGL_NO_SYNC)
     {
       g_autoptr (GError) local_error = NULL;
@@ -1251,24 +1135,21 @@ done:
 
   cogl_display_egl_ensure_current (COGL_DISPLAY_EGL (cogl_display));
 
+  if (!buffer_copied)
+    g_clear_object (&dst_buffer_gbm);
+
   return dst_buffer_gbm ? META_DRM_BUFFER (dst_buffer_gbm) : NULL;
 }
 
 static MetaDrmBufferDumb *
 secondary_gpu_get_next_dumb_buffer (MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state)
 {
-  MetaDrmBufferDumb *current_dumb_fb;
-  const int n_dumb_fbs = G_N_ELEMENTS (secondary_gpu_state->cpu.dumb_fbs);
-  int i;
+  unsigned int buffer_index;
 
-  current_dumb_fb = secondary_gpu_state->cpu.current_dumb_fb;
-  for (i = 0; i < n_dumb_fbs; i++)
-    {
-      if (current_dumb_fb == secondary_gpu_state->cpu.dumb_fbs[i])
-        return secondary_gpu_state->cpu.dumb_fbs[(i + 1) % n_dumb_fbs];
-    }
+  buffer_index = meta_secondary_gpu_copy_state_get_next_buffer_index (
+    secondary_gpu_state->copy_state);
 
-  return secondary_gpu_state->cpu.dumb_fbs[0];
+  return secondary_gpu_state->dumb_fbs[buffer_index];
 }
 
 static MetaDrmBuffer *
@@ -1284,7 +1165,7 @@ copy_shared_framebuffer_primary_gpu (CoglOnscreen                        *onscre
   MetaDrmBufferDumb *buffer_dumb;
   MetaDrmBuffer *buffer;
   int width, height;
-  CoglFramebuffer *dmabuf_fb;
+  g_autoptr (CoglFramebuffer) dmabuf_fb = NULL;
   CoglContext *cogl_context;
   CoglDisplay *cogl_display;
   CoglRenderer *cogl_renderer;
@@ -1295,7 +1176,7 @@ copy_shared_framebuffer_primary_gpu (CoglOnscreen                        *onscre
   uint32_t offset;
   uint32_t drm_format;
   uint64_t modifier;
-  int n_rectangles;
+  g_autoptr (MtkRegion) blit_region = NULL;
 
   COGL_TRACE_BEGIN_SCOPED (CopySharedFramebufferPrimaryGpu,
                            "copy_shared_framebuffer_primary_gpu()");
@@ -1351,7 +1232,7 @@ copy_shared_framebuffer_primary_gpu (CoglOnscreen                        *onscre
                                                         &modifier,
                                                         &error);
 
-  if (error)
+  if (!dmabuf_fb)
     {
       meta_topic (META_DEBUG_KMS,
                   "Failed to create DMA buffer for blitting: %s",
@@ -1359,31 +1240,23 @@ copy_shared_framebuffer_primary_gpu (CoglOnscreen                        *onscre
       return NULL;
     }
 
-  n_rectangles = mtk_region_num_rectangles (region);
-  if (((n_rectangles == 0 || n_rectangles > MAX_DAMAGE_RECTANGLES) &&
-       !cogl_framebuffer_blit (framebuffer,
-                               COGL_FRAMEBUFFER (dmabuf_fb),
-                               0, 0, 0, 0,
-                               width, height,
-                               &error)) ||
-      !cogl_framebuffer_blit_region (framebuffer, COGL_FRAMEBUFFER (dmabuf_fb),
-                                     region,
+  blit_region = meta_secondary_gpu_copy_state_get_damage (
+    secondary_gpu_state->copy_state,
+    region,
+    MAX_DAMAGE_RECTANGLES);
+  if (!cogl_framebuffer_blit_region (framebuffer,
+                                     dmabuf_fb,
+                                     blit_region,
                                      0, 0,
                                      &error))
-    {
-      g_object_unref (dmabuf_fb);
-      return NULL;
-    }
-
-  secondary_gpu_state->cpu.current_dumb_fb = buffer_dumb;
+    return NULL;
 
   return g_object_ref (buffer);
 }
 
 static MetaDrmBuffer *
 copy_shared_framebuffer_cpu (CoglOnscreen                        *onscreen,
-                             MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state,
-                             MetaRendererNativeGpuData           *renderer_gpu_data)
+                             MetaOnscreenNativeSecondaryGpuState *secondary_gpu_state)
 {
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *cogl_context = cogl_framebuffer_get_context (framebuffer);
@@ -1392,7 +1265,7 @@ copy_shared_framebuffer_cpu (CoglOnscreen                        *onscreen,
   int width, height, stride;
   uint32_t drm_format;
   void *buffer_data;
-  CoglBitmap *dumb_bitmap;
+  g_autoptr (CoglBitmap) dumb_bitmap = NULL;
   CoglPixelFormat cogl_format;
   const MetaFormatInfo *format_info;
 
@@ -1422,16 +1295,17 @@ copy_shared_framebuffer_cpu (CoglOnscreen                        *onscreen,
                                           stride,
                                           buffer_data);
 
+  cogl_bitmap_set_access (dumb_bitmap, COGL_BUFFER_ACCESS_WRITE);
+
   if (!cogl_framebuffer_read_pixels_into_bitmap (framebuffer,
                                                  0 /* x */,
                                                  0 /* y */,
                                                  COGL_READ_PIXELS_COLOR_BUFFER,
                                                  dumb_bitmap))
-    g_warning ("Failed to CPU-copy to a secondary GPU output");
-
-  g_object_unref (dumb_bitmap);
-
-  secondary_gpu_state->cpu.current_dumb_fb = buffer_dumb;
+    {
+      g_warning ("Failed to CPU-copy to a secondary GPU output");
+      return NULL;
+    }
 
   return g_object_ref (buffer);
 }
@@ -1487,8 +1361,7 @@ update_secondary_gpu_state_pre_swap_buffers (CoglOnscreen    *onscreen,
                 }
 
               copy = copy_shared_framebuffer_cpu (onscreen,
-                                                  secondary_gpu_state,
-                                                  renderer_gpu_data);
+                                                  secondary_gpu_state);
             }
           else if (!secondary_gpu_state->noted_primary_gpu_copy_ok)
             {
@@ -1497,6 +1370,11 @@ update_secondary_gpu_state_pre_swap_buffers (CoglOnscreen    *onscreen,
                           meta_render_device_get_name (render_device));
               secondary_gpu_state->noted_primary_gpu_copy_ok = TRUE;
             }
+
+          meta_secondary_gpu_copy_state_finish_frame (
+            secondary_gpu_state->copy_state,
+            region,
+            copy != NULL);
           break;
         }
     }
@@ -1590,11 +1468,6 @@ swap_buffer_result_feedback (const MetaKmsFeedback *kms_feedback,
   CoglOnscreen *onscreen = cogl_frame_info_get_onscreen (frame_info);
   const GError *error = NULL;
 
-  /*
-   * Page flipping failed, but we want to fail gracefully, so to avoid freezing
-   * the frame clock, emit a symbolic flip.
-   */
-
   error = meta_kms_feedback_get_error (kms_feedback);
   if (!error)
     {
@@ -1615,7 +1488,7 @@ swap_buffer_result_feedback (const MetaKmsFeedback *kms_feedback,
                         G_IO_ERROR_PERMISSION_DENIED))
     g_warning ("Page flip failed: %s", error->message);
 
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
+  frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
   notify_frame_info_complete (frame_info);
 
   meta_onscreen_native_clear_posted_fb (onscreen);
@@ -1811,77 +1684,6 @@ meta_onscreen_native_swap_buffers_with_damage (CoglOnscreen    *onscreen,
   return TRUE;
 }
 
-typedef struct _NextFrameReadySource {
-  GSource parent;
-  CoglOnscreen *onscreen;
-} NextFrameReadySource;
-
-static void
-mark_next_frame_kms_ready (CoglOnscreen *onscreen)
-{
-  MetaOnscreenNative *onscreen_native = META_ONSCREEN_NATIVE (onscreen);
-  CoglFrameInfo *frame_info;
-
-  frame_info = clutter_frame_get_cogl_frame_info (onscreen_native->next_frame);
-
-  if (frame_info->kms_ready_time_us == 0)
-    frame_info->kms_ready_time_us = g_get_monotonic_time ();
-}
-
-static gboolean
-next_frame_source_dispatch (GSource     *source,
-                            GSourceFunc  callback,
-                            gpointer     user_data)
-{
-  NextFrameReadySource *next_frame_ready_source;
-  MetaOnscreenNative *onscreen_native;
-
-  next_frame_ready_source = (NextFrameReadySource *) source;
-  mark_next_frame_kms_ready (next_frame_ready_source->onscreen);
-  onscreen_native = META_ONSCREEN_NATIVE (next_frame_ready_source->onscreen);
-  g_clear_pointer (&onscreen_native->next_frame_ready_source, g_source_destroy);
-  return G_SOURCE_REMOVE;
-}
-
-static GSourceFuncs next_frame_source_funcs = {
-  .dispatch = next_frame_source_dispatch,
-};
-
-static void
-maybe_mark_next_frame_kms_ready (CoglOnscreen *onscreen)
-{
-  MetaOnscreenNative *onscreen_native = META_ONSCREEN_NATIVE (onscreen);
-  g_autoptr (GMainContext) main_context = NULL;
-  MetaFrameNative *frame_native;
-  GSource *source;
-  NextFrameReadySource *next_frame_ready_source;
-  int sync_fd;
-
-  frame_native = meta_frame_native_from_frame (onscreen_native->next_frame);
-  sync_fd = meta_frame_native_peek_sync_fd (frame_native);
-  if (sync_fd < 0 ||
-      mtk_is_fd_readable (sync_fd))
-    {
-      mark_next_frame_kms_ready (onscreen);
-      return;
-    }
-
-  main_context = g_main_context_ref_thread_default ();
-
-  source = g_source_new (&next_frame_source_funcs,
-                         sizeof (NextFrameReadySource));
-  g_source_add_unix_fd (source, sync_fd, G_IO_IN);
-
-  g_source_set_static_name (source,
-                            "[mutter] Clutter onscreen native next frame");
-  g_source_attach (source, main_context);
-  g_source_unref (source);
-  onscreen_native->next_frame_ready_source = source;
-
-  next_frame_ready_source = (NextFrameReadySource *) source;
-  next_frame_ready_source->onscreen = onscreen;
-}
-
 static void
 maybe_post_next_frame (CoglOnscreen *onscreen)
 {
@@ -1899,7 +1701,6 @@ maybe_post_next_frame (CoglOnscreen *onscreen)
   MetaOutputKms *output_kms = META_OUTPUT_KMS (onscreen_native->output);
   MetaKmsConnector *kms_connector =
     meta_output_kms_get_kms_connector (output_kms);
-  MetaPowerSave power_save_mode;
   MetaKmsCrtc *kms_crtc;
   MetaKmsDevice *kms_device;
   MetaKmsUpdate *kms_update;
@@ -1933,17 +1734,18 @@ maybe_post_next_frame (CoglOnscreen *onscreen)
   if (onscreen_native->view == NULL)
     return;
 
+  frame_native = meta_frame_native_from_frame (onscreen_native->next_frame);
+
   if (onscreen_native->posted_frame)
     {
-      maybe_mark_next_frame_kms_ready (onscreen);
+      meta_frame_native_ensure_kms_ready (frame_native);
       return;
     }
 
-  g_clear_pointer (&onscreen_native->next_frame_ready_source, g_source_destroy);
+  meta_frame_native_cancel_kms_ready (frame_native);
 
   frame = g_steal_pointer (&onscreen_native->next_frame);
   frame_info = clutter_frame_get_cogl_frame_info (frame);
-  frame_native = meta_frame_native_from_frame (frame);
   region = meta_frame_native_get_damage (frame_native);
 
   is_direct_scanout = meta_frame_native_get_scanout (frame_native) != NULL;
@@ -2030,8 +1832,7 @@ maybe_post_next_frame (CoglOnscreen *onscreen)
       flip_flags = META_KMS_ASSIGN_PLANE_FLAG_NONE;
     }
 
-  power_save_mode = meta_monitor_manager_get_power_save_mode (monitor_manager);
-  if (power_save_mode != META_POWER_SAVE_ON)
+  if (meta_monitor_manager_is_power_saving (monitor_manager))
     {
       if (!onscreen_native->gbm.surface)
         {
@@ -2045,7 +1846,7 @@ maybe_post_next_frame (CoglOnscreen *onscreen)
                                                        onscreen);
     }
 
-  if (power_save_mode != META_POWER_SAVE_ON ||
+  if (meta_monitor_manager_is_power_saving (monitor_manager) ||
       meta_kms_is_shutting_down (kms))
     goto post_failed;
 
@@ -2140,7 +1941,7 @@ maybe_post_next_frame (CoglOnscreen *onscreen)
   return;
 
 post_failed:
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
+  frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
   notify_frame_info_complete (frame_info);
 }
 
@@ -2239,7 +2040,7 @@ scanout_result_feedback (const MetaKmsFeedback *kms_feedback,
         }
     }
 
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
+  frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
 
   notify_frame_info_complete (frame_info);
   meta_onscreen_native_clear_posted_fb (onscreen);
@@ -2521,7 +2322,7 @@ finish_frame_result_feedback (const MetaKmsFeedback *kms_feedback,
                         META_KMS_ERROR_EMPTY_UPDATE))
     g_warning ("Cursor update failed: %s", error->message);
 
-  frame_info->flags |= COGL_FRAME_INFO_FLAG_SYMBOLIC;
+  frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
 
   notify_frame_info_complete (frame_info);
   meta_onscreen_native_clear_posted_fb (onscreen);
@@ -2649,7 +2450,15 @@ meta_onscreen_native_discard_pending_swaps (CoglOnscreen *onscreen)
 
   render_source_remove_frame (onscreen_native->render_source,
                               onscreen_native->next_frame);
-  g_clear_pointer (&onscreen_native->next_frame_ready_source, g_source_destroy);
+
+  if (onscreen_native->next_frame)
+    {
+      CoglFrameInfo *frame_info =
+        clutter_frame_get_cogl_frame_info (onscreen_native->next_frame);
+
+      frame_info->flags |= COGL_FRAME_INFO_FLAG_DISCARDED;
+      notify_frame_info_complete (frame_info);
+    }
   g_clear_pointer (&onscreen_native->next_frame, clutter_frame_unref);
 }
 
@@ -2905,6 +2714,7 @@ create_bos_gbm (CoglOnscreen  *onscreen,
     meta_renderer_egl_get_renderer_gpu_data (META_RENDERER_EGL (cogl_renderer));
   MetaCrtcKms *crtc_kms = META_CRTC_KMS (onscreen_native->crtc);
   MetaKmsPlane *kms_plane = NULL;
+  MetaRendererNativeGpuData *crtc_gpu_data = NULL;
   uint32_t gbm_flags = GBM_BO_USE_RENDERING;
   size_t num_bos = G_N_ELEMENTS (onscreen_native->gbm.bos);
   MetaRenderDevice *render_device;
@@ -2918,7 +2728,18 @@ create_bos_gbm (CoglOnscreen  *onscreen,
   int i;
 
   should_be_sharable = should_surface_be_sharable (onscreen);
-  if (!should_be_sharable)
+  if (should_be_sharable)
+    {
+      MetaGpu *crtc_gpu = meta_crtc_get_gpu (onscreen_native->crtc);
+
+      crtc_gpu_data =
+        meta_renderer_native_get_gpu_data (renderer_native,
+                                           META_GPU_KMS (crtc_gpu));
+    }
+
+  if (!should_be_sharable ||
+      crtc_gpu_data->secondary.copy_mode ==
+      META_SHARED_FRAMEBUFFER_COPY_MODE_ZERO)
     {
       kms_plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
       gbm_flags |= GBM_BO_USE_SCANOUT;
@@ -3484,24 +3305,24 @@ create_secondary_gpu_buffers (CoglOnscreen                         *onscreen,
           continue;
         }
 
-      secondary_gpu_state->gbm.buffer_gbm[0] =
+      secondary_gpu_state->buffer_gbm[0] =
         create_secondary_gpu_buffer (onscreen, gbm_device, device_file,
                                      width, height, format,
                                      error);
-      if (!secondary_gpu_state->gbm.buffer_gbm[0])
+      if (!secondary_gpu_state->buffer_gbm[0])
         continue;
 
-      secondary_gpu_state->gbm.buffer_gbm[1] =
+      secondary_gpu_state->buffer_gbm[1] =
         create_secondary_gpu_buffer (onscreen, gbm_device, device_file,
                                      width, height, format,
                                      error);
-      if (secondary_gpu_state->gbm.buffer_gbm[1])
+      if (secondary_gpu_state->buffer_gbm[1])
         break;
 
-      g_clear_object (&secondary_gpu_state->gbm.buffer_gbm[0]);
+      g_clear_object (&secondary_gpu_state->buffer_gbm[0]);
     }
 
-  return secondary_gpu_state->gbm.buffer_gbm[0] != NULL;
+  return secondary_gpu_state->buffer_gbm[0] != NULL;
 }
 
 static gboolean
@@ -3527,7 +3348,6 @@ init_secondary_gpu_state_gpu_copy_mode (CoglOnscreen               *onscreen,
   gpu_kms = META_GPU_KMS (meta_crtc_get_gpu (onscreen_native->crtc));
   secondary_gpu_state->gpu_kms = gpu_kms;
   secondary_gpu_state->renderer_gpu_data = renderer_gpu_data;
-  secondary_gpu_state->gbm.buffer_index = -2;
 
   if (!create_secondary_gpu_buffers (onscreen,
                                      renderer_gpu_data,
@@ -3539,6 +3359,12 @@ init_secondary_gpu_state_gpu_copy_mode (CoglOnscreen               *onscreen,
       g_free (secondary_gpu_state);
       return FALSE;
     }
+
+  secondary_gpu_state->copy_state =
+    meta_secondary_gpu_copy_state_new (
+      G_N_ELEMENTS (secondary_gpu_state->buffer_gbm),
+      cogl_framebuffer_get_width (framebuffer),
+      cogl_framebuffer_get_height (framebuffer));
 
   onscreen_native->secondary_gpu_state = secondary_gpu_state;
 
@@ -3643,8 +3469,13 @@ init_secondary_gpu_state_cpu_copy_mode (MetaRendererNative         *renderer_nat
   secondary_gpu_state = g_new0 (MetaOnscreenNativeSecondaryGpuState, 1);
   secondary_gpu_state->renderer_gpu_data = renderer_gpu_data;
   secondary_gpu_state->gpu_kms = gpu_kms;
+  secondary_gpu_state->copy_state =
+    meta_secondary_gpu_copy_state_new (
+      G_N_ELEMENTS (secondary_gpu_state->dumb_fbs),
+      width,
+      height);
 
-  for (i = 0; i < G_N_ELEMENTS (secondary_gpu_state->cpu.dumb_fbs); i++)
+  for (i = 0; i < G_N_ELEMENTS (secondary_gpu_state->dumb_fbs); i++)
     {
       MetaDrmBuffer *dumb_buffer;
 
@@ -3658,7 +3489,7 @@ init_secondary_gpu_state_cpu_copy_mode (MetaRendererNative         *renderer_nat
           return FALSE;
         }
 
-      secondary_gpu_state->cpu.dumb_fbs[i] = META_DRM_BUFFER_DUMB (dumb_buffer);
+      secondary_gpu_state->dumb_fbs[i] = META_DRM_BUFFER_DUMB (dumb_buffer);
     }
 
   /*
@@ -3846,7 +3677,6 @@ meta_onscreen_native_dispose (GObject *object)
   MetaRendererNative *renderer_native = onscreen_native->renderer_native;
   MetaRendererNativeGpuData *renderer_gpu_data;
 
-  g_clear_pointer (&onscreen_native->next_frame_ready_source, g_source_destroy);
   g_clear_pointer (&onscreen_native->render_source, g_source_destroy);
   meta_onscreen_native_detach (onscreen_native);
 

@@ -481,6 +481,11 @@ test_cases += [
     'installed_args': bindir / 'gdctl',
   },
   {
+    'name': 'damage-history',
+    'suite': 'unit',
+    'sources': [ 'damage-history-unit-tests.c', ],
+  },
+  {
     'name': 'stage-views',
     'suite': 'compositor',
     'sources': [ 'stage-view-tests.c', ],
@@ -526,6 +531,11 @@ test_cases += [
     'name': 'window-created',
     'suite': 'core',
     'sources': [ 'window-created-tests.c', ],
+  },
+  {
+    'name': 'idle-monitor',
+    'suite': 'core',
+    'sources': [ 'idle-monitor-tests.c', ],
   },
 ]
 
@@ -650,6 +660,14 @@ test_cases += [
     'name': 'kms-utils',
     'suite': 'backends/native',
     'sources': [ 'kms-utils-unit-tests.c', ],
+  },
+  {
+    'name': 'secondary-gpu-copy-state',
+    'suite': 'backends/native',
+    'sources': [
+      'secondary-gpu-copy-state-unit-tests.c',
+      '../backends/native/meta-secondary-gpu-copy-state.c',
+    ],
   },
   {
     'name': 'native-virtual-monitor',

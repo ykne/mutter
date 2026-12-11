@@ -1498,7 +1498,9 @@ crtc_page_flip_feedback_flipped (MetaKmsCrtc  *crtc,
     .tv_usec = tv_usec,
   };
   presentation_time_us = meta_timeval_to_microseconds (&page_flip_timeval);
-  meta_kms_crtc_set_presentation_time (crtc, presentation_time_us);
+  meta_kms_crtc_set_presentation_time (crtc,
+                                       presentation_time_us,
+                                       sequence);
 
   if (crtc_frame->kms_ready_time_us &&
       !crtc_frame->pending_update &&
@@ -1542,15 +1544,6 @@ crtc_page_flip_feedback_flipped (MetaKmsCrtc  *crtc,
 }
 
 static void
-crtc_page_flip_feedback_ready (MetaKmsCrtc *crtc,
-                               gpointer     user_data)
-{
-  CrtcFrame *crtc_frame = user_data;
-
-  notify_crtc_frame_ready (crtc_frame);
-}
-
-static void
 crtc_page_flip_feedback_mode_set_fallback (MetaKmsCrtc *crtc,
                                            gpointer     user_data)
 {
@@ -1571,7 +1564,6 @@ crtc_page_flip_feedback_discarded (MetaKmsCrtc  *crtc,
 
 static const MetaKmsPageFlipListenerVtable crtc_page_flip_listener_vtable = {
   .flipped = crtc_page_flip_feedback_flipped,
-  .ready = crtc_page_flip_feedback_ready,
   .mode_set_fallback = crtc_page_flip_feedback_mode_set_fallback,
   .discarded = crtc_page_flip_feedback_discarded,
 };

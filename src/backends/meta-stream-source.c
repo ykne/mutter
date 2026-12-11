@@ -206,6 +206,11 @@ enum {
   SYNCOBJ_MINIMUM_N_DATAS
 };
 
+static MetaStreamRecordResult meta_stream_source_record_frame_with_timestamp (MetaStreamSource     *source,
+                                                                              MetaStreamRecordFlag  flags,
+                                                                              MetaStreamPaintPhase  paint_phase,
+                                                                              int64_t               frame_timestamp_us);
+
 static struct spa_data*
 syncobj_data_from_buffer (struct spa_buffer *spa_buffer,
                           int                offset)
@@ -1072,7 +1077,7 @@ do_record_frame (MetaStreamSource      *source,
 
       damage = mtk_region_copy (original_damage);
 
-      for (age = 1; age <= buffer_age; age++)
+      for (age = 1; age < buffer_age; age++)
         {
           const MtkRegion *old_damage;
 
@@ -1220,7 +1225,11 @@ meta_stream_source_record_frame (MetaStreamSource     *source,
                                  MetaStreamRecordFlag  flags,
                                  MetaStreamPaintPhase  paint_phase)
 {
+  MetaStreamSourcePrivate *priv =
+    meta_stream_source_get_instance_private (source);
   int64_t now_us = g_get_monotonic_time ();
+
+  priv->last_frame_timestamp_us = now_us;
 
   return meta_stream_source_record_frame_with_timestamp (source,
                                                          flags,
@@ -1447,7 +1456,7 @@ meta_stream_source_has_damage (MetaStreamSource *source)
   return priv->damage && !mtk_region_is_empty (priv->damage);
 }
 
-MetaStreamRecordResult
+static MetaStreamRecordResult
 meta_stream_source_record_frame_with_timestamp (MetaStreamSource     *source,
                                                 MetaStreamRecordFlag  flags,
                                                 MetaStreamPaintPhase  paint_phase,
@@ -1566,8 +1575,6 @@ meta_stream_source_record_frame_with_timestamp (MetaStreamSource     *source,
 
   record_result |= maybe_record_cursor (source, spa_buffer);
 
-  priv->last_frame_timestamp_us = frame_timestamp_us;
-
   if (header)
     {
       header->pts = frame_timestamp_us * SPA_NSEC_PER_USEC;
@@ -1588,6 +1595,34 @@ meta_stream_source_record_frame_with_timestamp (MetaStreamSource     *source,
                    !(spa_data->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED));
 
   return record_result;
+}
+
+static gboolean
+is_it_too_early (MetaStreamSource    *source,
+                 struct spa_fraction *framerate,
+                 int64_t              frame_timestamp_us,
+                 int64_t             *interval_us,
+                 int64_t             *nearest_frame_timestamp_us)
+{
+  MetaStreamSourcePrivate *priv =
+    meta_stream_source_get_instance_private (source);
+
+  if (framerate->num <= 0)
+    {
+      *interval_us = 0;
+      *nearest_frame_timestamp_us = frame_timestamp_us;
+      return FALSE;
+    }
+
+  *interval_us = ((G_USEC_PER_SEC * ((int64_t) framerate->denom)) /
+                  ((int64_t) framerate->num));
+
+  *nearest_frame_timestamp_us =
+    mtk_find_nearest_interval_boundary (priv->last_frame_timestamp_us,
+                                        frame_timestamp_us,
+                                        *interval_us);
+
+  return *nearest_frame_timestamp_us == priv->last_frame_timestamp_us;
 }
 
 MetaStreamRecordResult
@@ -1614,19 +1649,22 @@ meta_stream_source_maybe_record_frame_with_timestamp (MetaStreamSource     *sour
       return record_result;
     }
 
-  if (priv->video_format.max_framerate.num > 0 &&
-      priv->last_frame_timestamp_us != 0)
+  if (priv->last_frame_timestamp_us != 0)
     {
-      int64_t min_interval_us;
-      int64_t time_since_last_frame_us;
+      struct spa_fraction *framerate;
+      int64_t interval_us;
+      int64_t nearest_frame_timestamp_us;
 
-      min_interval_us =
-        ((G_USEC_PER_SEC * ((int64_t) priv->video_format.max_framerate.denom)) /
-         ((int64_t) priv->video_format.max_framerate.num));
+      if (priv->video_format.framerate.num > 1)
+        framerate = &priv->video_format.framerate;
+      else
+        framerate = &priv->video_format.max_framerate;
 
-      time_since_last_frame_us =
-        frame_timestamp_us - priv->last_frame_timestamp_us;
-      if (time_since_last_frame_us < min_interval_us)
+      if (is_it_too_early (source,
+                           framerate,
+                           frame_timestamp_us,
+                           &interval_us,
+                           &nearest_frame_timestamp_us))
         {
           meta_topic (META_DEBUG_SCREEN_CAST,
                       "Skipped recording frame on stream %u, too early",
@@ -1634,6 +1672,21 @@ meta_stream_source_maybe_record_frame_with_timestamp (MetaStreamSource     *sour
           meta_stream_source_queue_follow_up (source, flags);
           return record_result;
         }
+
+      if (priv->video_format.framerate.num > 1)
+        {
+          priv->last_frame_timestamp_us = nearest_frame_timestamp_us;
+        }
+      else
+        {
+          priv->last_frame_timestamp_us =
+            MAX (priv->last_frame_timestamp_us + interval_us,
+                 frame_timestamp_us);
+        }
+    }
+  else
+    {
+      priv->last_frame_timestamp_us = frame_timestamp_us;
     }
 
   return meta_stream_source_record_frame_with_timestamp (source,
@@ -2654,6 +2707,27 @@ maybe_create_syncobj (MetaStreamSource  *source,
                        g_steal_pointer (&timeline));
 }
 
+/* The NVIDIA driver does not attach fences to dma-bufs, so consumers relying on
+ * implicit synchronization can read a buffer the GPU is still writing.
+ */
+static gboolean
+dma_bufs_require_explicit_sync (MetaStreamSource *source)
+{
+  MetaStream *stream = meta_stream_source_get_stream (source);
+  MetaBackend *backend = meta_stream_get_backend (stream);
+  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
+  CoglContext *cogl_context =
+    clutter_backend_get_cogl_context (clutter_backend);
+  CoglRenderer *cogl_renderer = cogl_context_get_renderer (cogl_context);
+  const char *egl_vendor;
+
+  egl_vendor =
+    cogl_renderer_egl_query_string (COGL_RENDERER_EGL (cogl_renderer),
+                                    EGL_VENDOR);
+
+  return g_strcmp0 (egl_vendor, "NVIDIA") == 0;
+}
+
 static void
 on_stream_add_buffer (void             *data,
                       struct pw_buffer *buffer)
@@ -2673,24 +2747,52 @@ on_stream_add_buffer (void             *data,
     {
       MetaStream *stream = meta_stream_source_get_stream (source);
       CoglPixelFormat cogl_format;
+      GArray *modifiers;
 
       if (!cogl_pixel_format_from_spa_video_format (priv->video_format.format,
                                                     &cogl_format))
         g_assert_not_reached ();
 
-      dmabuf_handle =
-        meta_stream_create_dma_buf_handle (stream,
-                                           cogl_format,
-                                           priv->video_format.modifier,
-                                           priv->video_format.size.width,
-                                           priv->video_format.size.height);
+      modifiers = g_hash_table_lookup (priv->modifiers,
+                                       GINT_TO_POINTER (cogl_format));
+
+      if (dma_bufs_require_explicit_sync (source) &&
+          !spa_buffer_find_meta_data (spa_buffer, SPA_META_SyncTimeline,
+                                      sizeof (struct spa_meta_sync_timeline)))
+        {
+          /* If the consumer did not negotiate explicit synchronization when
+           * it's required, treat the allocation as failed so that the stream
+           * is renegotiated.
+           * Drop all modifiers at once: a single renegotiation then leaves only
+           * the shared memory format.
+           */
+          if (modifiers->len > 0)
+            {
+              meta_topic (META_DEBUG_SCREEN_CAST,
+                          "pw_stream %u does not use explicit sync, "
+                          "falling back to shared memory buffers",
+                          pw_stream_get_node_id (priv->pipewire_stream));
+
+              g_array_set_size (modifiers, 0);
+              meta_stream_source_renegotiate (source);
+            }
+
+          return;
+        }
+      else
+        {
+          dmabuf_handle =
+            meta_stream_create_dma_buf_handle (stream,
+                                               cogl_format,
+                                               priv->video_format.modifier,
+                                               priv->video_format.size.width,
+                                               priv->video_format.size.height);
+        }
+
       if (!dmabuf_handle)
         {
-          GArray *modifiers;
           int i;
 
-          modifiers = g_hash_table_lookup (priv->modifiers,
-                                           GINT_TO_POINTER (cogl_format));
           for (i = 0; i < modifiers->len; i++)
             {
               if (g_array_index (modifiers, uint64_t, i) ==

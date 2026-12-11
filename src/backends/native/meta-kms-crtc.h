@@ -80,8 +80,13 @@ gboolean meta_kms_crtc_is_active (MetaKmsCrtc *crtc);
 
 gboolean meta_kms_crtc_is_leased (MetaKmsCrtc *crtc);
 
-void meta_kms_crtc_set_presentation_time (MetaKmsCrtc *crtc,
-                                          int64_t      presentation_us);
+void meta_kms_crtc_set_presentation_time (MetaKmsCrtc  *crtc,
+                                          int64_t       presentation_us,
+                                          unsigned int  sequence);
+
+int64_t meta_kms_crtc_get_last_vblank_time_us (MetaKmsCrtc *crtc);
+
+int64_t meta_kms_crtc_get_last_vblank_sequence (MetaKmsCrtc *crtc);
 
 void meta_kms_crtc_set_vrr_presentation_time (MetaKmsCrtc *crtc,
                                               int64_t      presentation_us);
@@ -91,3 +96,7 @@ void meta_kms_crtc_adjust_deadline_evasion (MetaKmsCrtc *crtc,
                                             int64_t      lateness_us);
 
 int64_t meta_kms_crtc_get_deadline_evasion (MetaKmsCrtc *crtc);
+
+int64_t meta_kms_crtc_get_last_vblank (MetaKmsCrtc   *crtc,
+                                       unsigned int  *out_sequence,
+                                       GError       **error);

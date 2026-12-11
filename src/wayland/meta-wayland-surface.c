@@ -467,6 +467,8 @@ meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
   state->has_new_color_state = FALSE;
   state->color_state = NULL;
 
+  state->has_target_time = FALSE;
+
   state->fifo_wait = FALSE;
   state->fifo_barrier = FALSE;
 }
@@ -644,6 +646,14 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
         }
 
       from->subsurface_placement_ops = NULL;
+    }
+
+  if (from->has_target_time &&
+      (!to->has_target_time ||
+       from->target_time_us > to->target_time_us))
+    {
+      to->target_time_us = from->target_time_us;
+      to->has_target_time = TRUE;
     }
 
   if (from->fifo_wait)
@@ -889,6 +899,7 @@ void
 meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
                                   MetaWaylandSurfaceState *state)
 {
+  MetaSurfaceActor *actor = meta_wayland_surface_get_actor (surface);
   gboolean had_damage = FALSE;
   int old_width, old_height;
 
@@ -937,7 +948,9 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
           state->buffer->type != META_WAYLAND_BUFFER_TYPE_SINGLE_PIXEL));
     }
 
-  if (state->fifo_barrier)
+  if (state->fifo_barrier &&
+      actor &&
+      clutter_actor_pick_frame_clock (CLUTTER_ACTOR (actor), NULL))
     {
       surface->fifo_barrier = TRUE;
       meta_wayland_compositor_add_barrier_surface (surface->compositor,
@@ -1057,8 +1070,11 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
   wl_list_init (&state->presentation_feedback_list);
 
   if (!wl_list_empty (&surface->presentation_time.feedback_list))
-    meta_wayland_compositor_add_presentation_feedback_surface (surface->compositor,
-                                                               surface);
+    {
+      meta_wayland_compositor_ensure_presentation_feedback_surface (
+        surface->compositor,
+        surface);
+    }
 
   if (surface->role)
     {

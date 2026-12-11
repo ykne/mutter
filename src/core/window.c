@@ -4698,6 +4698,7 @@ meta_window_move_frame (MetaWindow *window,
   MtkRectangle rect = { root_x_nw, root_y_nw, 0, 0 };
 
   g_return_if_fail (!window->override_redirect);
+  g_return_if_fail (!window->unmanaging);
 
   flags = ((user_op ? META_MOVE_RESIZE_USER_ACTION : 0) |
            META_MOVE_RESIZE_MOVE_ACTION |
@@ -4797,6 +4798,7 @@ meta_window_move_resize_frame (MetaWindow  *window,
   MtkRectangle rect = { root_x_nw, root_y_nw, w, h };
 
   g_return_if_fail (!window->override_redirect);
+  g_return_if_fail (!window->unmanaging);
 
   flags = ((user_op ? META_MOVE_RESIZE_USER_ACTION : 0) |
            META_MOVE_RESIZE_MOVE_ACTION |
@@ -4867,6 +4869,8 @@ void
 meta_window_move_to_monitor (MetaWindow  *window,
                              int          monitor)
 {
+  g_return_if_fail (!window->unmanaging);
+
   meta_window_move_to_monitor_internal (window, 0, monitor);
 }
 
@@ -7744,7 +7748,13 @@ meta_window_set_wm_class (MetaWindow *window,
                           const char *wm_class,
                           const char *wm_instance)
 {
-  if (g_set_str (&window->res_class, wm_class) || g_set_str (&window->res_name, wm_instance))
+  gboolean class_changed;
+  gboolean name_changed;
+
+  class_changed = g_set_str (&window->res_class, wm_class);
+  name_changed = g_set_str (&window->res_name, wm_instance);
+
+  if (class_changed || name_changed)
     g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_WM_CLASS]);
 }
 

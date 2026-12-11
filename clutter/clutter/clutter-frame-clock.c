@@ -120,7 +120,6 @@ struct _ClutterFrameClock
 
   ClutterFrameClockState state;
   ClutterFrameClockMode mode;
-  ClutterFrameClockPowerState power_state;
 
   int64_t next_update_time_us;
 
@@ -168,6 +167,7 @@ struct _ClutterFrameClock
   int64_t timeline_target_us;
   int64_t timeline_time_us;
   gboolean timelines_playing;
+  gboolean timelines_use_presentation_time;
 
   int n_missed_frames;
   int64_t missed_frame_report_time_us;
@@ -256,13 +256,6 @@ clutter_frame_clock_set_refresh_rate (ClutterFrameClock *frame_clock,
   frame_clock->refresh_rate = refresh_rate;
   frame_clock->refresh_interval_us =
     (int64_t) (0.5 + G_USEC_PER_SEC / refresh_rate);
-}
-
-void
-clutter_frame_clock_set_power_state (ClutterFrameClock           *frame_clock,
-                                     ClutterFrameClockPowerState  power_state)
-{
-  frame_clock->power_state = power_state;
 }
 
 static Frame *
@@ -394,6 +387,24 @@ advance_timelines (ClutterFrameClock *frame_clock,
                                 frame_clock->output_name,
                                 delta_us);
 
+                  frame_clock->timelines_use_presentation_time = FALSE;
+                  frame_clock->timeline_time_us =
+                    frame_clock->next_presentation_time_us;
+                }
+              else if (frame_clock->timelines_use_presentation_time)
+                {
+                  frame_clock->timeline_time_us =
+                    frame_clock->next_presentation_time_us;
+                }
+              else if (delta_us > 2 * refresh_interval_us)
+                {
+                  CLUTTER_NOTE (FRAME_TIMINGS,
+                                "%s timelines lagging by %ld µs,"
+                                " using presentation times",
+                                frame_clock->output_name,
+                                delta_us);
+
+                  frame_clock->timelines_use_presentation_time = TRUE;
                   frame_clock->timeline_time_us =
                     frame_clock->next_presentation_time_us;
                 }
@@ -414,6 +425,7 @@ advance_timelines (ClutterFrameClock *frame_clock,
         }
       else
         {
+          frame_clock->timelines_use_presentation_time = FALSE;
           frame_clock->timeline_time_us =
             frame_clock->next_presentation_time_us;
         }
@@ -938,12 +950,12 @@ clutter_frame_clock_notify_presented (ClutterFrameClock *frame_clock,
 }
 
 void
-clutter_frame_clock_notify_ready (ClutterFrameClock *frame_clock)
+clutter_frame_clock_notify_discarded (ClutterFrameClock *frame_clock)
 {
-  COGL_TRACE_BEGIN_SCOPED (ClutterFrameClockNotifyReady, "Clutter::FrameClock::ready()");
-  COGL_TRACE_DESCRIBE (ClutterFrameClockNotifyReady, frame_clock->output_name);
+  COGL_TRACE_BEGIN_SCOPED (ClutterFrameClockNotifyDiscarded, "Clutter::FrameClock::discarded()");
+  COGL_TRACE_DESCRIBE (ClutterFrameClockNotifyDiscarded, frame_clock->output_name);
 
-  CLUTTER_NOTE (FRAME_CLOCK, "Frame for %s ready",
+  CLUTTER_NOTE (FRAME_CLOCK, "Frame for %s discarded",
                 frame_clock->output_name);
 
   if (frame_clock->next_next_presentation)
@@ -1207,9 +1219,6 @@ calculate_next_update_time_us (ClutterFrameClock *frame_clock,
                                                  refresh_interval_us / 2,
                                                  now_us),
                                             refresh_interval_us);
-
-  if (frame_clock->power_state != CLUTTER_FRAME_CLOCK_POWER_STATE_ON)
-    throttle = TRUE;
 
   if (!throttle &&
       should_update_now (frame_clock,
@@ -1986,7 +1995,7 @@ clutter_frame_clock_dispatch (ClutterFrameClock *frame_clock,
       break;
     case CLUTTER_FRAME_RESULT_IDLE:
       /* The frame was aborted; nothing to paint/present */
-      clutter_frame_clock_notify_ready (frame_clock);
+      clutter_frame_clock_notify_discarded (frame_clock);
       break;
     case CLUTTER_FRAME_RESULT_IGNORED:
       frame_clock->state = CLUTTER_FRAME_CLOCK_STATE_IDLE;
@@ -2259,7 +2268,6 @@ clutter_frame_clock_init (ClutterFrameClock *frame_clock)
 {
   frame_clock->state = CLUTTER_FRAME_CLOCK_STATE_INIT;
   frame_clock->mode = CLUTTER_FRAME_CLOCK_MODE_FIXED;
-  frame_clock->power_state = CLUTTER_FRAME_CLOCK_POWER_STATE_ON;
 }
 
 static void

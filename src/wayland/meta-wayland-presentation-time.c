@@ -122,10 +122,10 @@ on_after_paint (ClutterStage          *stage,
                 ClutterFrame          *frame,
                 MetaWaylandCompositor *compositor)
 {
-  struct wl_list *feedbacks;
+  struct wl_list *frame_feedbacks;
   GList *l;
 
-  feedbacks =
+  frame_feedbacks =
     meta_wayland_presentation_time_ensure_feedbacks (&compositor->presentation_time,
                                                      stage_view, frame->frame_count);
 
@@ -149,7 +149,7 @@ on_after_paint (ClutterStage          *stage,
       if (!wl_list_empty (&surface->presentation_time.feedback_list))
         {
           /* Add feedbacks to the list to be fired on presentation. */
-          wl_list_insert_list (feedbacks,
+          wl_list_insert_list (frame_feedbacks,
                                &surface->presentation_time.feedback_list);
           wl_list_init (&surface->presentation_time.feedback_list);
         }
@@ -376,18 +376,18 @@ meta_wayland_presentation_time_ensure_feedbacks (MetaWaylandPresentationTime *pr
                                                  ClutterStageView            *stage_view,
                                                  int64_t                      view_frame_counter)
 {
-  GHashTable *hash_table;
+  GHashTable *view_frames;
   struct wl_list *list;
 
-  hash_table = g_hash_table_lookup (presentation_time->feedbacks, stage_view);
-  if (!hash_table)
+  view_frames = g_hash_table_lookup (presentation_time->feedbacks, stage_view);
+  if (!view_frames)
     {
-      hash_table = g_hash_table_new_full (g_int64_hash, g_int64_equal, g_free,
-                                          destroy_feedback_list);
-      g_hash_table_insert (presentation_time->feedbacks, stage_view, hash_table);
+      view_frames = g_hash_table_new_full (g_int64_hash, g_int64_equal, g_free,
+                                           destroy_feedback_list);
+      g_hash_table_insert (presentation_time->feedbacks, stage_view, view_frames);
     }
 
-  list = g_hash_table_lookup (hash_table, &view_frame_counter);
+  list = g_hash_table_lookup (view_frames, &view_frame_counter);
   if (!list)
     {
       int64_t *key;
@@ -396,7 +396,7 @@ meta_wayland_presentation_time_ensure_feedbacks (MetaWaylandPresentationTime *pr
       *key = view_frame_counter;
       list = g_new0 (struct wl_list, 1);
       wl_list_init (list);
-      g_hash_table_insert (hash_table, key, list);
+      g_hash_table_insert (view_frames, key, list);
     }
 
   return list;
@@ -424,29 +424,31 @@ get_output_for_stage_view (MetaWaylandCompositor *compositor,
 }
 
 void
-meta_wayland_presentation_time_present_feedbacks (MetaWaylandCompositor *compositor,
-                                                  ClutterStageView      *stage_view,
-                                                  ClutterFrameInfo      *frame_info)
+meta_wayland_presentation_time_notify_frame_presented (MetaWaylandCompositor *compositor,
+                                                       ClutterStageView      *stage_view,
+                                                       ClutterFrameInfo      *frame_info)
 {
   struct wl_list *feedbacks;
-  GHashTable *hash_table;
+  GHashTable *view_frames;
   GHashTableIter iter;
-  int64_t *key;
+  int64_t *view_frame_counter;
 
-  hash_table = g_hash_table_lookup (compositor->presentation_time.feedbacks,
-                                    stage_view);
-  if (!hash_table)
+  view_frames = g_hash_table_lookup (compositor->presentation_time.feedbacks,
+                                     stage_view);
+  if (!view_frames)
     return;
 
-  g_hash_table_iter_init (&iter, hash_table);
-  while (g_hash_table_iter_next (&iter, (gpointer *) &key, (gpointer *)&feedbacks))
+  g_hash_table_iter_init (&iter, view_frames);
+  while (g_hash_table_iter_next (&iter,
+                                 (gpointer *) &view_frame_counter,
+                                 (gpointer *) &feedbacks))
     {
       MetaWaylandPresentationFeedback *feedback, *next;
 
-      if (*key > frame_info->view_frame_counter)
+      if (*view_frame_counter > frame_info->view_frame_counter)
         continue;
 
-      if (*key == frame_info->view_frame_counter)
+      if (*view_frame_counter == frame_info->view_frame_counter)
         {
           MetaWaylandOutput *output;
 
@@ -463,7 +465,112 @@ meta_wayland_presentation_time_present_feedbacks (MetaWaylandCompositor *composi
       g_hash_table_iter_remove (&iter);
     }
 
-  g_hash_table_remove (hash_table, &frame_info->view_frame_counter);
+  g_hash_table_remove (view_frames, &frame_info->view_frame_counter);
+}
+
+static gboolean
+feedback_is_replaced (struct wl_list                  *feedbacks,
+                      MetaWaylandPresentationFeedback *feedback)
+{
+  MetaWaylandPresentationFeedback *other_feedback;
+
+  wl_list_for_each (other_feedback, feedbacks, link)
+    {
+      if (other_feedback->surface == feedback->surface)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+void
+meta_wayland_presentation_time_notify_frame_discarded (MetaWaylandCompositor *compositor,
+                                                       ClutterStageView      *stage_view,
+                                                       CoglFrameInfo         *frame_info)
+{
+  int64_t view_frame_counter;
+  GHashTable *view_frames;
+  struct wl_list *frame_feedbacks;
+  MetaWaylandPresentationFeedback *feedback, *next;
+
+  view_frame_counter = cogl_frame_info_get_view_frame_counter (frame_info);
+
+  view_frames = g_hash_table_lookup (compositor->presentation_time.feedbacks,
+                                     stage_view);
+  if (!view_frames)
+    return;
+
+  frame_feedbacks = g_hash_table_lookup (view_frames, &view_frame_counter);
+
+  if (frame_feedbacks)
+    {
+      GHashTableIter iter;
+      int64_t *other_view_frame_counter;
+      struct wl_list *other_feedbacks;
+      struct wl_list *follow_up_frame_feedbacks = NULL;
+      int64_t follow_up_frame_counter = INT64_MAX;
+      struct wl_list pending_surface_feedbacks;
+
+      g_hash_table_iter_init (&iter, view_frames);
+      while (g_hash_table_iter_next (&iter,
+                                     (gpointer *) &other_view_frame_counter,
+                                     (gpointer *) &other_feedbacks))
+        {
+          if (*other_view_frame_counter > view_frame_counter &&
+              *other_view_frame_counter < follow_up_frame_counter)
+            {
+              follow_up_frame_counter = MIN (follow_up_frame_counter,
+                                             *other_view_frame_counter);
+              follow_up_frame_feedbacks = other_feedbacks;
+            }
+        }
+
+      /* For each feedback associated with the discarded frame, find if there is
+       * any new pending frame that should cause it to be discarded, or whether
+       * it should be migrated to the new frame.
+       *
+       * If no new frame is found, and there was no surface level feedbacks,
+       * move it back to the surface so that any future frame can handle it
+       * again.
+       */
+      wl_list_init (&pending_surface_feedbacks);
+      wl_list_for_each_safe (feedback, next, frame_feedbacks, link)
+        {
+          MetaWaylandSurface *surface = feedback->surface;
+
+          /* Conditionally migrate feedback; if not migrated, it'll be
+           * discarded when removed from the hash table.
+           */
+          if (follow_up_frame_feedbacks)
+            {
+              if (!feedback_is_replaced (follow_up_frame_feedbacks, feedback))
+                {
+                  wl_list_remove (&feedback->link);
+                  wl_list_insert (follow_up_frame_feedbacks, &feedback->link);
+                }
+            }
+          else if (wl_list_empty (&surface->presentation_time.feedback_list))
+            {
+              wl_list_remove (&feedback->link);
+              wl_list_insert (&pending_surface_feedbacks, &feedback->link);
+            }
+        }
+
+      wl_list_for_each_safe (feedback, next, &pending_surface_feedbacks, link)
+        {
+          MetaWaylandSurface *surface = feedback->surface;
+
+          wl_list_remove (&feedback->link);
+          wl_list_insert (&surface->presentation_time.feedback_list,
+                          &feedback->link);
+
+          meta_wayland_compositor_ensure_presentation_feedback_surface (
+            compositor,
+            surface);
+        }
+    }
+
+  g_hash_table_remove (view_frames, &view_frame_counter);
 }
 
 void

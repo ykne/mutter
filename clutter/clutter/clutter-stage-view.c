@@ -549,25 +549,11 @@ copy_shadowfb_to_onscreen (ClutterStageView *view,
   ClutterStageViewPrivate *priv =
     clutter_stage_view_get_instance_private (view);
   CoglFramebuffer *shadowfb = COGL_FRAMEBUFFER (priv->shadow.framebuffer);
-  g_autoptr (MtkRegion) damage_region = NULL;
   g_autoptr (GError) error = NULL;
-
-  if (mtk_region_is_empty (swap_region))
-    {
-      MtkRectangle full_damage = {
-        .width = cogl_framebuffer_get_width (priv->framebuffer),
-        .height = cogl_framebuffer_get_height (priv->framebuffer),
-      };
-      damage_region = mtk_region_create_rectangle (&full_damage);
-    }
-  else
-    {
-      damage_region = mtk_region_copy (swap_region);
-    }
 
   if (!cogl_framebuffer_blit_region (shadowfb,
                                      priv->framebuffer,
-                                     damage_region,
+                                     swap_region,
                                      0, 0,
                                      &error))
     g_warning ("Failed to blit shadow buffer: %s", error->message);
@@ -1008,6 +994,14 @@ end_frame_timing_measurement (ClutterStageView *view)
     }
 }
 
+static gboolean
+clutter_stage_view_is_painting_inhibited (ClutterStageView *view)
+{
+  ClutterStageViewClass *view_class = CLUTTER_STAGE_VIEW_GET_CLASS (view);
+
+  return view_class->is_painting_inhibited (view);
+}
+
 static ClutterFrameResult
 handle_frame_clock_frame (ClutterFrameClock *frame_clock,
                           ClutterFrame      *frame,
@@ -1043,7 +1037,8 @@ handle_frame_clock_frame (ClutterFrameClock *frame_clock,
   _clutter_stage_window_prepare_frame (stage_window, view, frame);
   clutter_stage_emit_prepare_frame (stage, view, frame);
 
-  if (clutter_stage_view_has_redraw_clip (view))
+  if (clutter_stage_view_has_redraw_clip (view) &&
+      !clutter_stage_view_is_painting_inhibited (view))
     {
       clutter_stage_emit_before_paint (stage, view, frame);
 
@@ -1107,12 +1102,14 @@ clutter_stage_view_notify_presented (ClutterStageView *view,
 }
 
 void
-clutter_stage_view_notify_ready (ClutterStageView *view)
+clutter_stage_view_notify_discarded (ClutterStageView *view,
+                                     CoglFrameInfo    *frame_info)
 {
   ClutterStageViewPrivate *priv =
     clutter_stage_view_get_instance_private (view);
 
-  clutter_frame_clock_notify_ready (priv->frame_clock);
+  clutter_stage_notify_frame_discarded (priv->stage, view, frame_info);
+  clutter_frame_clock_notify_discarded (priv->frame_clock);
 }
 
 static void
